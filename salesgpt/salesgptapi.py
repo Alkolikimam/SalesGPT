@@ -15,7 +15,7 @@ class SalesGPTAPI:
         config_path: str,
         verbose: bool = True,
         max_num_turns: int = 20,
-        model_name: str = "gpt-3.5-turbo",
+                     model_name: str = "ollama/llama3.2:3b",
         product_catalog: str = "examples/sample_product_catalog.txt",
         use_tools=True,
     ):
@@ -40,7 +40,7 @@ class SalesGPTAPI:
     def initialize_agent(self):
         config = {"verbose": self.verbose}
         if self.config_path:
-            with open(self.config_path, "r") as f:
+            with open(self.config_path, "r", encoding="utf-8") as f:
                 config.update(json.load(f))
             if self.verbose:
                 print(f"Loaded agent config: {config}")

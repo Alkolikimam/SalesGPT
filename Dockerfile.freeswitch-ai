@@ -1,0 +1,266 @@
+# ============================================================
+# STAGE 1 - BUILD DEPENDENCIES + FREESWITCH + mod_audio_stream
+# ============================================================
+
+FROM debian:12-slim AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig:/usr/local/freeswitch/lib/pkgconfig:/usr/local/freeswitch/lib64/pkgconfig
+ENV LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64:/usr/local/freeswitch/lib:/usr/local/freeswitch/lib64
+
+# ============================================================
+# BUILD TOOLS + COMMON FREESWITCH DEPS
+# ============================================================
+
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    git \
+    build-essential \
+    cmake \
+    pkg-config \
+    autoconf \
+    automake \
+    libtool \
+    libtool-bin \
+    yasm \
+    nasm \
+    wget \
+    curl \
+    libssl-dev \
+    zlib1g-dev \
+    libevent-dev \
+    libspeex-dev \
+    libspeexdsp-dev \
+    libsqlite3-dev \
+    libcurl4-openssl-dev \
+    libpcre3-dev \
+    libedit-dev \
+    libldns-dev \
+    libsndfile1-dev \
+    libopus-dev \
+    libjpeg-dev \
+    libtiff-dev \
+    uuid-dev \
+    libncurses-dev \
+    libexpat1-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+
+# ============================================================
+# SPANDSP
+# ============================================================
+
+WORKDIR /usr/src
+
+RUN git clone \
+    --depth 1 \
+    https://github.com/freeswitch/spandsp.git
+
+WORKDIR /usr/src/spandsp
+
+RUN ./bootstrap.sh
+
+RUN ./configure \
+    --prefix=/usr/local
+
+RUN make -j"$(nproc)"
+
+RUN make install
+
+RUN ldconfig
+
+
+# ============================================================
+# SOFIA-SIP
+# ============================================================
+
+WORKDIR /usr/src
+
+RUN git clone \
+    --depth 1 \
+    https://github.com/freeswitch/sofia-sip.git
+
+WORKDIR /usr/src/sofia-sip
+
+RUN ./bootstrap.sh
+
+RUN ./configure \
+    --prefix=/usr/local
+
+RUN make -j"$(nproc)"
+
+RUN make install
+
+RUN ldconfig
+
+
+# ============================================================
+# FREESWITCH 1.10.12
+# ============================================================
+
+WORKDIR /usr/src
+
+RUN git clone \
+    --depth 1 \
+    --branch v1.10.12 \
+    https://github.com/signalwire/freeswitch.git
+
+WORKDIR /usr/src/freeswitch
+
+RUN ./bootstrap.sh -j
+
+
+# ============================================================
+# MINIMAL FREESWITCH BUILD
+#
+# Burada çalışan telefon sunucumuzu üretmiyoruz.
+# Sadece mod_audio_stream derlemek için FreeSWITCH core,
+# headers ve pkg-config dosyalarına ihtiyacımız var.
+#
+# Bu yüzden mod_verto, mod_av, mod_signalwire vb.
+# dependency isteyen tüm default modülleri devre dışı bırakıyoruz.
+# ============================================================
+
+RUN printf '%s\n' \
+    'applications/mod_commands' \
+    'applications/mod_dptools' \
+    > modules.conf
+
+RUN echo "===== MINIMAL MODULES.CONF =====" \
+    && cat modules.conf \
+    && echo "==============================="
+
+# ============================================================
+# VERIFY SPEEX BEFORE CONFIGURE
+# ============================================================
+
+RUN echo "===== SPEEX CHECK =====" \
+    && pkg-config --modversion speex \
+    && pkg-config --modversion speexdsp
+
+
+# ============================================================
+# CONFIGURE FREESWITCH
+# ============================================================
+
+RUN PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig" \
+    ./configure \
+    --prefix=/usr/local/freeswitch
+
+
+# ============================================================
+# BUILD FREESWITCH
+# ============================================================
+
+RUN make -j"$(nproc)"
+
+RUN make install
+
+
+# ============================================================
+# VERIFY FREESWITCH DEVELOPMENT FILES
+# ============================================================
+
+RUN echo "===== FREESWITCH PC FILE =====" \
+    && find /usr/local/freeswitch \
+       -name "freeswitch.pc" \
+       -print
+
+RUN PKG_CONFIG_PATH="/usr/local/freeswitch/lib/pkgconfig:/usr/local/freeswitch/lib64/pkgconfig" \
+    pkg-config \
+    --modversion \
+    freeswitch
+
+
+# ============================================================
+# mod_audio_stream
+# ============================================================
+
+WORKDIR /usr/src
+
+RUN git clone \
+    --recurse-submodules \
+    https://github.com/amigniter/mod_audio_stream.git
+
+WORKDIR /usr/src/mod_audio_stream
+
+RUN mkdir -p build
+
+WORKDIR /usr/src/mod_audio_stream/build
+
+RUN PKG_CONFIG_PATH="/usr/local/freeswitch/lib/pkgconfig:/usr/local/freeswitch/lib64/pkgconfig" \
+    cmake \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DUSE_TLS=OFF \
+        ..
+
+RUN make -j"$(nproc)"
+
+
+# ============================================================
+# FIND COMPILED MODULE
+# ============================================================
+
+RUN MODFILE="$(find /usr/src/mod_audio_stream -type f -name 'mod_audio_stream.so' | head -n 1)" \
+    && echo "FOUND MODULE: $MODFILE" \
+    && test -n "$MODFILE" \
+    && cp "$MODFILE" /tmp/mod_audio_stream.so
+
+
+# ============================================================
+# DEPENDENCY CHECK
+# ============================================================
+
+RUN echo "===== MOD_AUDIO_STREAM LDD =====" \
+    && ldd /tmp/mod_audio_stream.so
+
+
+# ============================================================
+# STAGE 2 - CURRENT FREESWITCH RUNTIME
+# ============================================================
+
+# ============================================================
+# COLLECT RUNTIME LIBRARIES
+# ============================================================
+
+FROM builder AS runtime-libs
+
+RUN mkdir -p /tmp/runtime-libs \
+    && cp -L /usr/lib/x86_64-linux-gnu/libevent-2.1.so.7* /tmp/runtime-libs/ \
+    && cp -L /usr/lib/x86_64-linux-gnu/libevent_core-2.1.so.7* /tmp/runtime-libs/ 2>/dev/null || true
+
+RUN cp -L /usr/lib/x86_64-linux-gnu/libevent_pthreads-2.1.so.7* /tmp/runtime-libs/ 2>/dev/null || true
+
+RUN cp -L /usr/lib/x86_64-linux-gnu/libspeexdsp.so.1* /tmp/runtime-libs/ 2>/dev/null || true
+
+RUN cp -L /usr/lib/x86_64-linux-gnu/libssl.so.3* /tmp/runtime-libs/ 2>/dev/null || true
+
+RUN cp -L /usr/lib/x86_64-linux-gnu/libcrypto.so.3* /tmp/runtime-libs/ 2>/dev/null || true
+
+RUN cp -L /usr/lib/x86_64-linux-gnu/libz.so.1* /tmp/runtime-libs/ 2>/dev/null || true
+
+RUN cp -L /usr/lib/x86_64-linux-gnu/libstdc++.so.6* /tmp/runtime-libs/ 2>/dev/null || true
+
+RUN cp -L /lib/x86_64-linux-gnu/libgcc_s.so.1* /tmp/runtime-libs/ 2>/dev/null || true
+
+RUN echo "===== RUNTIME LIBS =====" \
+    && ls -lah /tmp/runtime-libs
+
+
+# ============================================================
+# FINAL FREESWITCH IMAGE
+# ============================================================
+
+FROM safarov/freeswitch:latest
+
+
+# mod_audio_stream
+COPY --from=builder \
+    /tmp/mod_audio_stream.so \
+    /usr/lib/freeswitch/mod/mod_audio_stream.so
+
+
+# mod_audio_stream runtime dependencies
+COPY --from=runtime-libs \
+    /tmp/runtime-libs/ \
+    /usr/lib/

@@ -1,32 +1,63 @@
-version: '3.8'
 services:
+
   frontend:
     build:
-      context: ./frontend
+      context: .
       dockerfile: Dockerfile.frontend
-    volumes:
-      - ./frontend:/usr/src/app
     container_name: frontend
+    restart: unless-stopped
+    env_file:
+      - .env.fe
     environment:
-      - NEXT_PUBLIC_API_URL=http://localhost:8000
-    env_file:  # Added line for specifying an environment file
-      - .env.fe  # Specifying the .env.fe file
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+      NEXT_PUBLIC_ENVIRONMENT: development
     ports:
       - "3000:3000"
     depends_on:
       - backend
-    stdin_open: true
-    tty: true
-    
+    volumes:
+      - ./frontend:/usr/src/app
+
   backend:
     build:
-      context: ./
+      context: .
       dockerfile: Dockerfile.backend
-    volumes:
-      - .:/app
     container_name: backend
+    restart: unless-stopped
     env_file:
       - .env
     ports:
       - "8000:8000"
-    # Removed the ports section from backend as it is not allowed in build context
+    volumes:
+      - .:/app
+
+  freeswitch:
+    image: salesgpt-freeswitch-ai:latest
+    container_name: freeswitch
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./freeswitch-config:/etc/freeswitch
+      - freeswitch_recordings:/recordings
+    ports:
+      - "5060:5060/udp"
+      - "8021:8021/tcp"
+      - "16384-16484:16384-16484/udp"
+
+  vad-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.vad
+    container_name: vad-worker
+    restart: unless-stopped
+    volumes:
+      - freeswitch_recordings:/recordings
+    environment:
+      RECORDINGS_DIR: /recordings
+    depends_on:
+      - freeswitch
+
+
+volumes:
+  freeswitch_recordings:

@@ -1,0 +1,242 @@
+# ============================================================
+# SALESGPT - PATCHED mod_audio_stream
+#
+# Amaç:
+# Outbound parked FreeSWITCH kanalında müşteri sesi WRITE
+# tarafında bulunduğu için mod_audio_stream'i WRITE stream
+# üzerinden çalıştırmak.
+# ============================================================
+
+FROM debian:12-slim AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig:/usr/local/freeswitch/lib/pkgconfig:/usr/local/freeswitch/lib64/pkgconfig
+ENV LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64:/usr/local/freeswitch/lib:/usr/local/freeswitch/lib64
+
+
+# ============================================================
+# BUILD DEPENDENCIES
+# ============================================================
+
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    git \
+    build-essential \
+    cmake \
+    pkg-config \
+    autoconf \
+    automake \
+    libtool \
+    libtool-bin \
+    yasm \
+    nasm \
+    wget \
+    curl \
+    libssl-dev \
+    zlib1g-dev \
+    libevent-dev \
+    libspeex-dev \
+    libspeexdsp-dev \
+    libsqlite3-dev \
+    libcurl4-openssl-dev \
+    libpcre3-dev \
+    libedit-dev \
+    libldns-dev \
+    libsndfile1-dev \
+    libopus-dev \
+    libjpeg-dev \
+    libtiff-dev \
+    uuid-dev \
+    libncurses-dev \
+    libexpat1-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+
+# ============================================================
+# SPANDSP
+# ============================================================
+
+WORKDIR /usr/src
+
+RUN git clone \
+    --depth 1 \
+    https://github.com/freeswitch/spandsp.git
+
+WORKDIR /usr/src/spandsp
+
+RUN ./bootstrap.sh \
+    && ./configure --prefix=/usr/local \
+    && make -j"$(nproc)" \
+    && make install \
+    && ldconfig
+
+
+# ============================================================
+# SOFIA SIP
+# ============================================================
+
+WORKDIR /usr/src
+
+RUN git clone \
+    --depth 1 \
+    https://github.com/freeswitch/sofia-sip.git
+
+WORKDIR /usr/src/sofia-sip
+
+RUN ./bootstrap.sh \
+    && ./configure --prefix=/usr/local \
+    && make -j"$(nproc)" \
+    && make install \
+    && ldconfig
+
+
+# ============================================================
+# FREESWITCH 1.10.12 DEV ENVIRONMENT
+# ============================================================
+
+WORKDIR /usr/src
+
+RUN git clone \
+    --depth 1 \
+    --branch v1.10.12 \
+    https://github.com/signalwire/freeswitch.git
+
+WORKDIR /usr/src/freeswitch
+
+RUN ./bootstrap.sh -j
+
+# Sadece core + minimum modüller.
+RUN printf '%s\n' \
+    'applications/mod_commands' \
+    'applications/mod_dptools' \
+    > modules.conf
+
+RUN PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig" \
+    ./configure \
+    --prefix=/usr/local/freeswitch
+
+RUN make -j"$(nproc)" \
+    && make install
+
+
+# ============================================================
+# mod_audio_stream
+# ============================================================
+
+WORKDIR /usr/src
+
+RUN git clone \
+    --recurse-submodules \
+    https://github.com/amigniter/mod_audio_stream.git
+
+WORKDIR /usr/src/mod_audio_stream
+
+
+# ============================================================
+# CRITICAL SALESGPT PATCH
+#
+# Upstream:
+# mono = SMBF_READ_STREAM
+# callback only READ -> stream_frame()
+# callback WRITE -> ignore
+#
+# Bizim outbound B-leg / park mimarimiz:
+# müşteri audio WRITE tarafında.
+#
+# Bu nedenle:
+# 1) başlangıç stream'i WRITE yap
+# 2) WRITE callback'te stream_frame() çalıştır
+# ============================================================
+
+# ============================================================
+# SALESGPT PATCH - CUSTOMER AUDIO = WRITE STREAM
+# ============================================================
+
+RUN sed -i \
+    's/switch_media_bug_flag_t flags = SMBF_READ_STREAM;/switch_media_bug_flag_t flags = SMBF_WRITE_STREAM;/' \
+    mod_audio_stream.c \
+    && sed -i \
+    '/case SWITCH_ABC_TYPE_WRITE:/,/default:/c\
+        case SWITCH_ABC_TYPE_WRITE:\
+            if (tech_pvt->close_requested) {\
+                return SWITCH_FALSE;\
+            }\
+            return stream_frame(bug);\
+\
+        default:' \
+    mod_audio_stream.c
+
+RUN echo "===== SALESGPT AUDIO PATCH =====" \
+    && grep -n "switch_media_bug_flag_t flags" mod_audio_stream.c \
+    && grep -A8 -B2 "SWITCH_ABC_TYPE_WRITE" mod_audio_stream.c
+
+
+# ============================================================
+# PATCH'I BUILD LOGUNDA DOĞRULA
+# ============================================================
+
+RUN grep -n \
+    "SMBF_WRITE_STREAM" \
+    mod_audio_stream.c
+
+RUN grep -A8 -B2 \
+    "SWITCH_ABC_TYPE_WRITE" \
+    mod_audio_stream.c
+
+
+# ============================================================
+# BUILD mod_audio_stream
+# ============================================================
+
+RUN mkdir -p build
+
+WORKDIR /usr/src/mod_audio_stream/build
+
+RUN PKG_CONFIG_PATH="/usr/local/freeswitch/lib/pkgconfig:/usr/local/freeswitch/lib64/pkgconfig" \
+    cmake \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DUSE_TLS=OFF \
+    ..
+
+RUN make -j"$(nproc)"
+
+
+# ============================================================
+# MODULE
+# ============================================================
+
+RUN MODFILE="$(find /usr/src/mod_audio_stream -type f -name 'mod_audio_stream.so' | head -n 1)" \
+    && test -n "$MODFILE" \
+    && cp "$MODFILE" /tmp/mod_audio_stream.so
+
+
+# ============================================================
+# COLLECT RUNTIME LIBRARIES
+# ============================================================
+
+RUN mkdir -p /tmp/runtime-libs \
+    && cp -L /usr/lib/x86_64-linux-gnu/libevent-2.1.so.7* /tmp/runtime-libs/
+
+RUN cp -L /usr/lib/x86_64-linux-gnu/libevent_core-2.1.so.7* /tmp/runtime-libs/ 2>/dev/null || true
+RUN cp -L /usr/lib/x86_64-linux-gnu/libevent_pthreads-2.1.so.7* /tmp/runtime-libs/ 2>/dev/null || true
+RUN cp -L /usr/lib/x86_64-linux-gnu/libspeexdsp.so.1* /tmp/runtime-libs/ 2>/dev/null || true
+RUN cp -L /usr/lib/x86_64-linux-gnu/libssl.so.3* /tmp/runtime-libs/ 2>/dev/null || true
+RUN cp -L /usr/lib/x86_64-linux-gnu/libcrypto.so.3* /tmp/runtime-libs/ 2>/dev/null || true
+RUN cp -L /usr/lib/x86_64-linux-gnu/libz.so.1* /tmp/runtime-libs/ 2>/dev/null || true
+RUN cp -L /usr/lib/x86_64-linux-gnu/libstdc++.so.6* /tmp/runtime-libs/ 2>/dev/null || true
+RUN cp -L /lib/x86_64-linux-gnu/libgcc_s.so.1* /tmp/runtime-libs/ 2>/dev/null || true
+
+
+# ============================================================
+# FINAL IMAGE
+# ============================================================
+
+FROM safarov/freeswitch:latest
+
+COPY --from=builder \
+    /tmp/mod_audio_stream.so \
+    /usr/lib/freeswitch/mod/mod_audio_stream.so
+
+COPY --from=builder \
+    /tmp/runtime-libs/ \
+    /usr/lib/

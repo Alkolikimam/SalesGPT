@@ -6,13 +6,24 @@ import requests
 from langchain.agents import Tool
 from langchain.chains import RetrievalQA
 from langchain.text_splitter import CharacterTextSplitter
-from langchain_community.chat_models import BedrockChat
+from langchain_community.chat_models import BedrockChat, ChatLiteLLM
 from langchain_community.vectorstores import Chroma
-from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
 from litellm import completion
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+
+class ChromaEmbeddingFunction:
+    def __init__(self):
+        self._ef = DefaultEmbeddingFunction()
+
+    def embed_documents(self, texts):
+        return self._ef(texts)
+
+    def embed_query(self, text):
+        return self._ef([text])[0]
+
 
 def setup_knowledge_base(
     product_catalog: str = None, model_name: str = "gpt-3.5-turbo"
@@ -27,9 +38,9 @@ def setup_knowledge_base(
     text_splitter = CharacterTextSplitter(chunk_size=5000, chunk_overlap=200)
     texts = text_splitter.split_text(product_catalog)
 
-    llm = ChatOpenAI(model_name="gpt-4-0125-preview", temperature=0)
+    llm = ChatLiteLLM(model="groq/llama-3.3-70b-versatile", temperature=0)
 
-    embeddings = OpenAIEmbeddings()
+    embeddings = ChromaEmbeddingFunction()
     docsearch = Chroma.from_texts(
         texts, embeddings, collection_name="product-knowledge-base"
     )
@@ -65,7 +76,7 @@ def completion_bedrock(model_id, system_prompt, messages, max_tokens=1000):
 
 def get_product_id_from_query(query, product_price_id_mapping_path):
     # Load product_price_id_mapping from a JSON file
-    with open(product_price_id_mapping_path, "r") as f:
+    with open(product_price_id_mapping_path, "r", encoding="utf-8") as f:
         product_price_id_mapping = json.load(f)
 
     # Serialize the product_price_id_mapping to a JSON string for inclusion in the prompt
